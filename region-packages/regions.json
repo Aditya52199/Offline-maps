@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "regions": [
+    {
+      "id": "central-india",
+      "name": "Central India arterial corridors",
+      "version": "1.0.0",
+      "description": "Map coverage with the current sparse arterial road graph around Bhopal and Indore.",
+      "bounds": [
+        74.838,
+        19.936,
+        83.382,
+        25.419
+      ],
+      "mapUrl": "https://github.com/Aditya52199/Offline-maps/releases/download/region-v1.0.0/central-india-1.0.0-map.mbtiles",
+      "mapBytes": 271712256,
+      "routingUrl": "https://github.com/Aditya52199/Offline-maps/releases/download/region-v1.0.0/central-india-1.0.0-road_network.json",
+      "routingBytes": 266745,
+      "valhallaTilesUrl": "https://github.com/Aditya52199/Offline-maps/releases/download/region-v1.0.0/central-india-1.0.0-valhalla_tiles.tar",
+      "valhallaTilesBytes": 362792960
+    }
+  ]
+}

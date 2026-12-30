@@ -1,14 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
-import '../../core/ai/ai_intent_engine.dart';
+
+import '../../core/online/online_place_search.dart';
 import '../../core/storage/database_manager.dart';
 
 class SearchOverlay extends StatefulWidget {
   final Function(LatLng location, String name) onSearchResultSelected;
+  final String geocoderBaseUrl;
 
   const SearchOverlay({
     super.key,
     required this.onSearchResultSelected,
+    required this.geocoderBaseUrl,
   });
 
   @override
@@ -18,66 +21,77 @@ class SearchOverlay extends StatefulWidget {
 class _SearchOverlayState extends State<SearchOverlay> {
   final TextEditingController _controller = TextEditingController();
   final DatabaseManager _dbManager = DatabaseManager();
-  final AiIntentEngine _aiEngine = AiIntentEngine();
-
+  final OnlinePlaceSearch _onlinePlaceSearch = OnlinePlaceSearch();
   List<Map<String, dynamic>> _searchResults = [];
   bool _isSearching = false;
-  String? _detectedIntent;
+  bool _onlineResults = false;
+  String? _searchError;
+  int _searchGeneration = 0;
 
-  void _onQueryChanged(String query) async {
-    if (query.trim().isEmpty) {
-      setState(() {
-        _searchResults = [];
-        _isSearching = false;
-        _detectedIntent = null;
-      });
-      return;
-    }
-
+  void _onQueryChanged(String _) {
+    ++_searchGeneration;
     setState(() {
+      _searchResults = [];
+      _onlineResults = false;
+      _searchError = null;
+      _isSearching = false;
+    });
+  }
+
+  Future<void> _submitQuery(String query) async {
+    final normalizedQuery = query.trim();
+    if (normalizedQuery.length < 2) return;
+    final generation = ++_searchGeneration;
+    setState(() {
+      _searchResults = [];
+      _onlineResults = false;
+      _searchError = null;
       _isSearching = true;
     });
 
-    final intent = await _aiEngine.detectIntent(query);
-    String filterQuery = query;
+    try {
+      final localResults = await _dbManager.searchPois(normalizedQuery);
+      if (!mounted || generation != _searchGeneration) return;
+      if (localResults.isNotEmpty) {
+        setState(() {
+          _searchResults = localResults;
+          _isSearching = false;
+        });
+        return;
+      }
 
-    if (intent == 'search_gas_station') {
-      filterQuery = 'gas_station';
-    } else if (intent == 'search_hospital') {
-      filterQuery = 'hospital';
-    } else if (intent == 'search_food') {
-      filterQuery = 'cafe';
-    }
-
-    final results = await _dbManager.searchPois(filterQuery);
-
-    if (mounted) {
+      final remoteResults = await _onlinePlaceSearch.search(
+        query: normalizedQuery,
+        baseUrl: widget.geocoderBaseUrl,
+      );
+      if (!mounted || generation != _searchGeneration) return;
       setState(() {
-        _searchResults = results;
-        _detectedIntent = intent;
+        _searchResults = remoteResults;
+        _onlineResults = true;
+        _isSearching = false;
+      });
+    } catch (_) {
+      if (!mounted || generation != _searchGeneration) return;
+      setState(() {
+        _searchError = 'Place search is unavailable. Try again later.';
         _isSearching = false;
       });
     }
   }
 
-  void _onCategorySelected(String categoryKey, String label) {
-    _controller.text = label;
-    _onQueryChanged(categoryKey);
-  }
-
-  void _selectResult(Map<String, dynamic> poi) {
-    final lat = (poi['latitude'] as num).toDouble();
-    final lng = (poi['longitude'] as num).toDouble();
-    final name = poi['name'] as String;
-
+  void _selectResult(Map<String, dynamic> place) {
+    final lat = (place['latitude'] as num).toDouble();
+    final lng = (place['longitude'] as num).toDouble();
+    final name = place['name'] as String;
     widget.onSearchResultSelected(LatLng(lat, lng), name);
-
     _controller.clear();
+    ++_searchGeneration;
     setState(() {
       _searchResults = [];
-      _detectedIntent = null;
+      _onlineResults = false;
+      _searchError = null;
+      _isSearching = false;
     });
-
     FocusScope.of(context).unfocus();
   }
 
@@ -92,117 +106,102 @@ class _SearchOverlayState extends State<SearchOverlay> {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Card(
-          elevation: 8,
-          shadowColor: Colors.black26,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-            child: Column(
-              children: [
-                TextField(
-                  controller: _controller,
-                  onChanged: _onQueryChanged,
-                  decoration: InputDecoration(
-                    hintText: 'Search offline location or AI command...',
-                    hintStyle: TextStyle(color: Colors.grey.shade500, fontSize: 15),
-                    prefixIcon: const Icon(Icons.search, color: Colors.blueAccent),
-                    suffixIcon: _controller.text.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.clear, size: 20),
-                            onPressed: () {
-                              _controller.clear();
-                              _onQueryChanged('');
-                            },
-                          )
-                        : const Icon(Icons.mic, color: Colors.grey),
-                    border: InputBorder.none,
-                  ),
-                ),
-                if (_isSearching) const LinearProgressIndicator(minHeight: 2),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        // Quick Category Chips
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
+        Material(
+          elevation: 7,
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          child: Column(
             children: [
-              _buildCategoryChip('search_gas_station', '⛽ Gas Stations', Colors.orange),
-              const SizedBox(width: 8),
-              _buildCategoryChip('search_hospital', '🏥 Hospitals', Colors.red),
-              const SizedBox(width: 8),
-              _buildCategoryChip('search_food', '☕ Food & Cafe', Colors.brown),
-              const SizedBox(width: 8),
-              _buildCategoryChip('atm', '🏦 ATMs', Colors.green),
+              TextField(
+                controller: _controller,
+                onChanged: _onQueryChanged,
+                onSubmitted: _submitQuery,
+                textInputAction: TextInputAction.search,
+                decoration: InputDecoration(
+                  hintText: 'Search places or addresses',
+                  hintStyle: TextStyle(color: Colors.grey.shade600),
+                  prefixIcon: IconButton(
+                    tooltip: 'Search',
+                    icon: const Icon(Icons.search, color: Colors.black87),
+                    onPressed: () => _submitQuery(_controller.text),
+                  ),
+                  suffixIcon: _controller.text.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'Clear search',
+                          icon: const Icon(Icons.close),
+                          onPressed: () {
+                            _controller.clear();
+                            _onQueryChanged('');
+                          },
+                        ),
+                  border: InputBorder.none,
+                  contentPadding: const EdgeInsets.symmetric(vertical: 16),
+                ),
+              ),
+              if (_isSearching) const LinearProgressIndicator(minHeight: 2),
             ],
           ),
         ),
-        if (_detectedIntent != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Chip(
-                avatar: const Icon(Icons.auto_awesome, size: 16, color: Colors.blue),
-                label: Text('AI Intent: ${_detectedIntent!}'),
-                backgroundColor: Colors.blue.shade50,
-                labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ),
         if (_searchResults.isNotEmpty)
           Card(
-            elevation: 6,
+            elevation: 7,
             margin: const EdgeInsets.only(top: 6),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            clipBehavior: Clip.antiAlias,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 240),
+              constraints: const BoxConstraints(maxHeight: 300),
               child: ListView.separated(
                 shrinkWrap: true,
                 itemCount: _searchResults.length,
                 separatorBuilder: (_, _) => const Divider(height: 1),
                 itemBuilder: (context, index) {
-                  final poi = _searchResults[index];
+                  final place = _searchResults[index];
                   return ListTile(
-                    leading: Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.red.withAlpha(25),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.location_on, color: Colors.red, size: 20),
-                    ),
+                    leading: const Icon(Icons.location_on_outlined),
                     title: Text(
-                      poi['name'] as String,
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                      place['name'] as String,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                     subtitle: Text(
-                      'Lat: ${(poi['latitude'] as num).toStringAsFixed(3)}, Lon: ${(poi['longitude'] as num).toStringAsFixed(3)}',
-                      style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+                      (place['display_name'] as String?) ??
+                          '${(place['latitude'] as num).toStringAsFixed(4)}, '
+                              '${(place['longitude'] as num).toStringAsFixed(4)}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    trailing: const Icon(Icons.arrow_forward_ios, size: 14, color: Colors.grey),
-                    onTap: () => _selectResult(poi),
+                    onTap: () => _selectResult(place),
                   );
                 },
               ),
             ),
           ),
+        if (_searchError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6, left: 12),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                _searchError!,
+                style: const TextStyle(color: Colors.black87, fontSize: 12),
+              ),
+            ),
+          ),
+        if (_onlineResults)
+          const Padding(
+            padding: EdgeInsets.only(top: 4, right: 8),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Text(
+                'Search results © OpenStreetMap contributors',
+                style: TextStyle(fontSize: 10, color: Colors.black87),
+              ),
+            ),
+          ),
       ],
-    );
-  }
-
-  Widget _buildCategoryChip(String key, String label, Color color) {
-    return ActionChip(
-      avatar: Text(label.split(' ')[0], style: const TextStyle(fontSize: 14)),
-      label: Text(label.substring(2), style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 12)),
-      backgroundColor: Colors.white,
-      elevation: 3,
-      shadowColor: Colors.black26,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      onPressed: () => _onCategorySelected(key, label.substring(2)),
     );
   }
 }

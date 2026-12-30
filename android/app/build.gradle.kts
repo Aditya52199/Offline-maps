@@ -40,6 +40,13 @@ flutter {
     source = "../.."
 }
 
+dependencies {
+    // Native on-device Valhalla actor for routing against installed tile extracts.
+    implementation("io.github.rallista:valhalla-mobile:0.6.4")
+    implementation("io.github.rallista:valhalla-models:0.5.2")
+    implementation("io.github.rallista:valhalla-models-config:0.5.2")
+}
+
 configurations.all {
     resolutionStrategy {
         force("org.tensorflow:tensorflow-lite:2.16.1")

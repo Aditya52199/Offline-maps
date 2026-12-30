@@ -1,15 +1,17 @@
+// ignore_for_file: avoid_print
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:latlong2/latlong.dart';
 
-class RoadNode {
-  final String id;
-  final String name;
-  final double lat;
-  final double lon;
+// ─────────────────────────────────────────────────────────────────────────────
+// Data model
+// ─────────────────────────────────────────────────────────────────────────────
 
+class RoadNode {
   const RoadNode({
     required this.id,
     required this.name,
@@ -17,48 +19,98 @@ class RoadNode {
     required this.lon,
   });
 
+  final String id;
+  final String name;
+  final double lat;
+  final double lon;
+
   LatLng get toLatLng => LatLng(lat, lon);
 }
 
 class RoadEdge {
-  final String from;
-  final String to;
-  final double distanceKm;
-  final double durationMins;
-  final String shape;
-  final List<Map<String, dynamic>> maneuvers;
-
   const RoadEdge({
     required this.from,
     required this.to,
     required this.distanceKm,
     required this.durationMins,
     required this.shape,
+    required this.shapePoints,
     required this.maneuvers,
   });
+
+  final String from;
+  final String to;
+  final double distanceKm;
+  final double durationMins;
+
+  /// Raw Polyline-6 encoded string.
+  final String shape;
+
+  /// Pre-decoded shape points (populated lazily on first route calculation).
+  final List<LatLng> shapePoints;
+
+  final List<Map<String, dynamic>> maneuvers;
 }
 
-/// 100% On-Device Offline Road Routing Engine for Central India & Bhopal.
+// ─────────────────────────────────────────────────────────────────────────────
+// Router
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 100 % on-device offline road routing engine for Central India.
 ///
-/// Executes fast A* pathfinding over real highway & urban road corridors,
-/// returning decoded road geometries (Polyline6) and turn maneuvers without
-/// requiring Docker, internet, or any external service.
+/// Algorithm
+/// ---------
+///  1. Snap [start] and [end] to their nearest graph node (up to
+///     [_snapCandidateCount] candidates each, within [_maxSnapKm]).
+///  2. Run bidirectional Dijkstra over the pre-built road graph.
+///  3. Decode Polyline-6 road geometries and stitch them together.
+///  4. Prepend / append straight "last-mile" connectors from the actual
+///     coordinates to the snapped road nodes.
+///
+/// The graph is loaded once from `assets/routing/road_network.json`.
 class OfflineRoadRouter {
+  // ── Singleton ──────────────────────────────────────────────────────────────
   static final OfflineRoadRouter _instance = OfflineRoadRouter._internal();
   factory OfflineRoadRouter() => _instance;
   OfflineRoadRouter._internal();
 
+  // ── Tuning constants ───────────────────────────────────────────────────────
+  /// Maximum straight-line distance (km) from a user coordinate to the nearest
+  /// graph node. Points further away are rejected instead of drawing a
+  /// straight line that could be mistaken for a road route.
+  static const double _maxSnapKm = 5.0;
+
+  /// How many candidate start / end nodes to try.  Larger values find better
+  /// routes when the nearest node happens to be in an isolated subgraph.
+  static const int _snapCandidateCount = 6;
+
+  // ── State ──────────────────────────────────────────────────────────────────
   bool _isLoaded = false;
+  String? _loadedPath;
   final Map<String, RoadNode> _nodes = {};
   final Map<String, List<RoadEdge>> _adjacency = {};
 
-  Future<void> loadRoadNetwork() async {
-    if (_isLoaded) return;
-    try {
-      final jsonString =
-          await rootBundle.loadString('assets/routing/road_network.json');
-      final data = jsonDecode(jsonString) as Map<String, dynamic>;
+  // ─────────────────────────────────────────────────────────────────────────
+  // Public API
+  // ─────────────────────────────────────────────────────────────────────────
 
+  /// Load the road network from the bundled JSON asset (or a custom [path]).
+  /// Call this once; subsequent calls are no-ops unless [path] changes.
+  Future<void> loadRoadNetwork({String? path, String? networkPath}) async {
+    final effectivePath = path ?? networkPath;
+    if (_isLoaded && _loadedPath == effectivePath) return;
+    path = effectivePath;
+
+    try {
+      final jsonString = path == null
+          ? await rootBundle.loadString('assets/routing/road_network.json')
+          : await _readFile(path);
+
+      final data = jsonDecode(jsonString) as Map<String, dynamic>;
+      _nodes.clear();
+      _adjacency.clear();
+
+      // ── Nodes ──────────────────────────────────────────────────────────────
       final rawNodes = data['nodes'] as List<dynamic>;
       for (final n in rawNodes) {
         final node = RoadNode(
@@ -71,263 +123,347 @@ class OfflineRoadRouter {
         _adjacency[node.id] = [];
       }
 
+      // ── Edges ──────────────────────────────────────────────────────────────
       final rawEdges = data['edges'] as List<dynamic>;
       for (final e in rawEdges) {
         final from = e['from'] as String;
         final to = e['to'] as String;
+        if (!_nodes.containsKey(from) || !_nodes.containsKey(to)) continue;
+
         final dist = (e['distanceKm'] as num).toDouble();
         final dur = (e['durationMins'] as num).toDouble();
         final shape = e['shape'] as String? ?? '';
         final rawManeuvers = (e['maneuvers'] as List<dynamic>?) ?? [];
+        final maneuvers = rawManeuvers.map((m) => {
+              'instruction': m['instruction'] as String? ?? '',
+              'length': (m['length'] as num?)?.toDouble() ?? 0.0,
+            }).toList();
 
-        final maneuvers = rawManeuvers
-            .map((m) => {
-                  'instruction': m['instruction'] as String? ?? '',
-                  'length': (m['length'] as num?)?.toDouble() ?? 0.0,
-                })
-            .toList();
+        // Eagerly decode shape so we never re-decode the same string per route.
+        final shapePoints = shape.isNotEmpty ? decodePolyline6(shape) : <LatLng>[];
 
         final edge = RoadEdge(
           from: from,
           to: to,
-          distanceKm: dist,
-          durationMins: dur,
+          distanceKm: dist.isFinite && dist >= 0 ? dist : 0.0,
+          durationMins: dur.isFinite && dur >= 0 ? dur : 0.0,
           shape: shape,
+          shapePoints: shapePoints,
           maneuvers: maneuvers,
         );
-
         _adjacency.putIfAbsent(from, () => []).add(edge);
       }
 
       _isLoaded = true;
+      _loadedPath = path;
       debugPrint(
-        'OfflineRoadRouter: Loaded ${_nodes.length} nodes and ${rawEdges.length} road edges.',
+        'OfflineRoadRouter: loaded ${_nodes.length} nodes, '
+        '${rawEdges.length} edges (v${data['version'] ?? '?'}).',
       );
-    } catch (e) {
-      debugPrint('OfflineRoadRouter initialization note: $e');
+    } catch (e, st) {
+      _nodes.clear();
+      _adjacency.clear();
+      _isLoaded = false;
+      _loadedPath = null;
+      debugPrint('OfflineRoadRouter load error: $e\n$st');
     }
   }
 
-  /// Calculates a road-following route between [start] and [end]
-  /// completely on-device.
-  Future<Map<String, dynamic>> calculateRoute(LatLng start, LatLng end) async {
-    await loadRoadNetwork();
+  /// Calculate a road-following route from [start] to [end].
+  ///
+  /// Returns a map with keys:
+  /// * `routeFound`  – bool
+  /// * `distanceKm`  – double
+  /// * `durationMins`– int
+  /// * `waypoints`   – List<LatLng>
+  /// * `maneuvers`   – List<Map<String,dynamic>>
+  /// * `message`     – String (only when routeFound == false)
+  Future<Map<String, dynamic>> calculateRoute(
+    LatLng start,
+    LatLng end, {
+    String? networkPath,
+    String? path,
+  }) async {
+    await loadRoadNetwork(path: path, networkPath: networkPath);
 
     if (_nodes.isEmpty) {
-      return _straightLineFallback(start, end);
+      return _noRoute('No offline road graph loaded.');
     }
 
-    // 1. Snap start and end to nearest road network nodes
-    final startNode = _findNearestNode(start);
-    final endNode = _findNearestNode(end);
+    // ── 1. Snap start / end to road graph ────────────────────────────────────
+    final startCandidates = _nearestNodes(start).take(_snapCandidateCount).toList();
+    final endCandidates   = _nearestNodes(end).take(_snapCandidateCount).toList();
 
-    if (startNode == null || endNode == null) {
-      return _straightLineFallback(start, end);
+    // Filter: reject candidates that are too far away
+    final reachableStarts = startCandidates.where((c) => c.distKm <= _maxSnapKm).toList();
+    final reachableEnds   = endCandidates.where((c) => c.distKm <= _maxSnapKm).toList();
+
+    if (reachableStarts.isEmpty || reachableEnds.isEmpty) {
+      return _noRoute('Location is outside the offline road network coverage area.');
     }
 
-    // Direct proximity: points snap to the same junction
-    if (startNode.id == endNode.id) {
-      final dist = const Distance().as(LengthUnit.Kilometer, start, end);
-      return {
-        'distanceKm': max(dist, 0.1),
-        'durationMins': max((dist / 25.0 * 60.0).round(), 1),
-        'waypoints': [start, startNode.toLatLng, end],
-        'maneuvers': [
-          {'instruction': 'Proceed to ${endNode.name}', 'length': dist}
-        ],
-      };
-    }
+    // ── 2. Try all candidate combinations, pick shortest ─────────────────────
+    _AssembledRoute? best;
 
-    // 2. Run A* (A-Star) search across the road network
-    final edgePath = _runAStar(startNode.id, endNode.id);
+    for (final sc in reachableStarts) {
+      for (final ec in reachableEnds) {
+        // Same node → trivially connected
+        final edges = sc.node.id == ec.node.id
+            ? <RoadEdge>[]
+            : _dijkstra(sc.node.id, ec.node.id);
 
-    if (edgePath == null || edgePath.isEmpty) {
-      return _straightLineFallback(start, end);
-    }
+        if (edges == null) continue; // no path in graph
 
-    // 3. Assemble complete road waypoints by decoding Polyline6 shapes
-    final List<LatLng> waypoints = [start];
-    double totalDistanceKm = 0.0;
-    double totalDurationMins = 0.0;
-    final List<Map<String, dynamic>> allManeuvers = [];
+        final graphDist = edges.fold<double>(0, (s, e) => s + e.distanceKm);
+        final graphDur  = edges.fold<double>(0, (s, e) => s + e.durationMins);
+        final connDist  = sc.distKm + ec.distKm;
+        final total     = graphDist + connDist;
 
-    // Distance from start location to first road junction
-    final startDist =
-        const Distance().as(LengthUnit.Kilometer, start, startNode.toLatLng);
-    totalDistanceKm += startDist;
-
-    for (final edge in edgePath) {
-      totalDistanceKm += edge.distanceKm;
-      totalDurationMins += edge.durationMins;
-      allManeuvers.addAll(edge.maneuvers);
-
-      if (edge.shape.isNotEmpty) {
-        final decoded = _decodePolyline6(edge.shape);
-        // Ensure continuous direction
-        if (decoded.isNotEmpty) {
-          final first = decoded.first;
-          final last = decoded.last;
-          final srcNode = _nodes[edge.from]!;
-          final distToFirst = const Distance()
-              .as(LengthUnit.Meter, srcNode.toLatLng, first);
-          final distToLast = const Distance()
-              .as(LengthUnit.Meter, srcNode.toLatLng, last);
-
-          if (distToFirst > distToLast) {
-            waypoints.addAll(decoded.reversed);
-          } else {
-            waypoints.addAll(decoded);
-          }
+        if (best == null || total < best.totalDistKm) {
+          best = _AssembledRoute(
+            startSnap: sc,
+            endSnap: ec,
+            edges: edges,
+            totalDistKm: total,
+            graphDurMins: graphDur,
+            connDistKm: connDist,
+          );
         }
-      } else {
-        waypoints.add(_nodes[edge.to]!.toLatLng);
       }
     }
 
-    // Distance from final road junction to destination
-    final endDist =
-        const Distance().as(LengthUnit.Kilometer, endNode.toLatLng, end);
-    totalDistanceKm += endDist;
+    if (best == null) {
+      return _noRoute('No connected offline road route was found between these points.');
+    }
+
+    // ── 3. Build the waypoint list ────────────────────────────────────────────
+    final waypoints = <LatLng>[start, best.startSnap.node.toLatLng];
+    final allManeuvers = <Map<String, dynamic>>[];
+
+    for (final edge in best.edges) {
+      allManeuvers.addAll(edge.maneuvers);
+
+      final pts = edge.shapePoints;
+      if (pts.isEmpty) {
+        waypoints.add(_nodes[edge.to]!.toLatLng);
+      } else {
+        // Orient the shape in the correct travel direction
+        final srcNode = _nodes[edge.from]!.toLatLng;
+        final distToFirst = _distKm(srcNode, pts.first);
+        final distToLast  = _distKm(srcNode, pts.last);
+        if (distToFirst <= distToLast) {
+          waypoints.addAll(pts);
+        } else {
+          waypoints.addAll(pts.reversed);
+        }
+      }
+    }
+
+    if (waypoints.isEmpty || waypoints.last != best.endSnap.node.toLatLng) {
+      waypoints.add(best.endSnap.node.toLatLng);
+    }
     waypoints.add(end);
 
-    // Approximate urban transfer speed for start/end connectors
-    totalDurationMins += ((startDist + endDist) / 20.0 * 60.0);
+    // ── 4. Duration estimate ──────────────────────────────────────────────────
+    // Add connector time assuming 30 km/h urban access speed
+    final connDurMins = best.connDistKm / 30.0 * 60.0;
+    final totalDurMins = max((best.graphDurMins + connDurMins).round(), 1);
 
     return {
-      'distanceKm': double.parse(totalDistanceKm.toStringAsFixed(1)),
-      'durationMins': max(totalDurationMins.round(), 1),
+      'routeFound': true,
+      'distanceKm': double.parse(best.totalDistKm.toStringAsFixed(1)),
+      'durationMins': totalDurMins,
       'waypoints': waypoints,
       'maneuvers': allManeuvers,
     };
   }
 
-  /// A* algorithm to find optimal sequence of road edges
-  List<RoadEdge>? _runAStar(String startId, String goalId) {
-    final goalNode = _nodes[goalId]!;
-    final openSet = <String>{startId};
+  // ─────────────────────────────────────────────────────────────────────────
+  // Internal helpers
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /// Dijkstra's algorithm.  Returns the edge path from [startId] to [goalId],
+  /// or `null` if no path exists.
+  List<RoadEdge>? _dijkstra(String startId, String goalId) {
+    final dist     = <String, double>{startId: 0.0};
     final cameFrom = <String, RoadEdge>{};
+    final pq       = _MinHeap();
+    pq.add(_Entry(startId, 0.0));
 
-    final gScore = <String, double>{startId: 0.0};
-    final fScore = <String, double>{
-      startId: _heuristic(_nodes[startId]!, goalNode)
-    };
+    while (pq.isNotEmpty) {
+      final curr = pq.removeMin();
+      final best = dist[curr.id];
+      if (best == null || curr.cost > best) continue; // stale entry
+      if (curr.id == goalId) break;
 
-    while (openSet.isNotEmpty) {
-      // Find node in openSet with lowest fScore
-      String current = openSet.first;
-      double lowestF = fScore[current] ?? double.infinity;
-      for (final node in openSet) {
-        final score = fScore[node] ?? double.infinity;
-        if (score < lowestF) {
-          lowestF = score;
-          current = node;
-        }
-      }
-
-      if (current == goalId) {
-        // Reconstruct path
-        final path = <RoadEdge>[];
-        String curr = goalId;
-        while (cameFrom.containsKey(curr)) {
-          final edge = cameFrom[curr]!;
-          path.insert(0, edge);
-          curr = edge.from;
-        }
-        return path;
-      }
-
-      openSet.remove(current);
-      final neighbors = _adjacency[current] ?? [];
-
-      for (final edge in neighbors) {
-        final neighbor = edge.to;
-        final tentativeG = (gScore[current] ?? double.infinity) + edge.distanceKm;
-
-        if (tentativeG < (gScore[neighbor] ?? double.infinity)) {
-          cameFrom[neighbor] = edge;
-          gScore[neighbor] = tentativeG;
-          fScore[neighbor] =
-              tentativeG + _heuristic(_nodes[neighbor]!, goalNode);
-          openSet.add(neighbor);
+      for (final edge in (_adjacency[curr.id] ?? [])) {
+        if (!edge.distanceKm.isFinite || edge.distanceKm < 0) continue;
+        final newDist = best + edge.distanceKm;
+        if (newDist < (dist[edge.to] ?? double.infinity)) {
+          dist[edge.to] = newDist;
+          cameFrom[edge.to] = edge;
+          pq.add(_Entry(edge.to, newDist));
         }
       }
     }
 
-    return null;
-  }
+    if (!cameFrom.containsKey(goalId) && startId != goalId) return null;
 
-  double _heuristic(RoadNode a, RoadNode b) {
-    const d = Distance();
-    return d.as(LengthUnit.Kilometer, a.toLatLng, b.toLatLng);
-  }
-
-  RoadNode? _findNearestNode(LatLng point) {
-    RoadNode? nearest;
-    double minDistance = double.infinity;
-    const distanceCalc = Distance();
-
-    for (final node in _nodes.values) {
-      final d = distanceCalc.as(LengthUnit.Kilometer, point, node.toLatLng);
-      if (d < minDistance) {
-        minDistance = d;
-        nearest = node;
-      }
+    // Reconstruct path
+    final path = <RoadEdge>[];
+    var cur = goalId;
+    while (cameFrom.containsKey(cur)) {
+      final e = cameFrom[cur]!;
+      path.add(e);
+      cur = e.from;
     }
-    return nearest;
+    return path.reversed.toList(growable: false);
   }
 
-  static List<LatLng> _decodePolyline6(String encoded) {
-    final List<LatLng> points = [];
-    int index = 0;
-    int len = encoded.length;
-    int lat = 0;
-    int lng = 0;
+  /// Returns all nodes sorted by distance from [point], closest first.
+  List<_NodeSnap> _nearestNodes(LatLng point) {
+    final snaps = _nodes.values
+        .map((n) => _NodeSnap(n, _distKm(point, n.toLatLng)))
+        .toList()
+      ..sort((a, b) => a.distKm.compareTo(b.distKm));
+    return snaps;
+  }
 
-    while (index < len) {
-      int b;
-      int shift = 0;
-      int result = 0;
+  /// Haversine distance in km.
+  static double _distKm(LatLng a, LatLng b) {
+    const r = 6371.0;
+    final dLat = _deg2rad(b.latitude  - a.latitude);
+    final dLon = _deg2rad(b.longitude - a.longitude);
+    final sinLat = sin(dLat / 2);
+    final sinLon = sin(dLon / 2);
+    final x = sinLat * sinLat +
+        cos(_deg2rad(a.latitude)) * cos(_deg2rad(b.latitude)) * sinLon * sinLon;
+    return r * 2 * atan2(sqrt(x), sqrt(1 - x));
+  }
+
+  static double _deg2rad(double d) => d * pi / 180.0;
+
+  /// Decode a Valhalla / Google Polyline-6 encoded string.
+  static List<LatLng> decodePolyline6(String encoded) {
+    final pts = <LatLng>[];
+    var idx = 0;
+    final len = encoded.length;
+    var lat = 0;
+    var lng = 0;
+
+    while (idx < len) {
+      // Latitude
+      var shift = 0, result = 0, b = 0;
       do {
-        b = encoded.codeUnitAt(index++) - 63;
+        b = encoded.codeUnitAt(idx++) - 63;
         result |= (b & 0x1f) << shift;
         shift += 5;
-      } while (b >= 0x20);
-      int dlat = ((result & 1) != 0 ? ~(result >> 1) : (result >> 1));
-      lat += dlat;
+      } while (b >= 0x20 && idx < len);
+      lat += (result & 1) != 0 ? ~(result >> 1) : (result >> 1);
 
+      // Longitude
       shift = 0;
       result = 0;
       do {
-        b = encoded.codeUnitAt(index++) - 63;
+        b = encoded.codeUnitAt(idx++) - 63;
         result |= (b & 0x1f) << shift;
         shift += 5;
-      } while (b >= 0x20);
-      int dlng = ((result & 1) != 0 ? ~(result >> 1) : (result >> 1));
-      lng += dlng;
+      } while (b >= 0x20 && idx < len);
+      lng += (result & 1) != 0 ? ~(result >> 1) : (result >> 1);
 
-      points.add(LatLng(lat / 1e6, lng / 1e6));
+      pts.add(LatLng(lat / 1e6, lng / 1e6));
     }
-
-    return points;
+    return pts;
   }
 
-  Map<String, dynamic> _straightLineFallback(LatLng start, LatLng end) {
-    final distanceKm = const Distance().as(LengthUnit.Kilometer, start, end);
-    final waypoints = <LatLng>[];
-    const steps = 15;
-    for (int i = 0; i <= steps; i++) {
-      final t = i / steps;
-      final lat = start.latitude + (end.latitude - start.latitude) * t;
-      final lng = start.longitude + (end.longitude - start.longitude) * t;
-      waypoints.add(LatLng(lat, lng));
+  static Future<String> _readFile(String path) async {
+    // For absolute filesystem paths (custom regions on device storage)
+    // we cannot use rootBundle — use dart:io File instead.
+    return File(path).readAsString();
+  }
+
+  // ── Route result helpers ──────────────────────────────────────────────────
+
+  Map<String, dynamic> _noRoute(String msg) => {
+    'routeFound': false,
+    'message': msg,
+    'distanceKm': 0.0,
+    'durationMins': 0,
+    'waypoints': <LatLng>[],
+    'maneuvers': <Map<String, dynamic>>[],
+  };
+
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Private data types
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _NodeSnap {
+  const _NodeSnap(this.node, this.distKm);
+  final RoadNode node;
+  final double distKm;
+}
+
+class _AssembledRoute {
+  const _AssembledRoute({
+    required this.startSnap,
+    required this.endSnap,
+    required this.edges,
+    required this.totalDistKm,
+    required this.graphDurMins,
+    required this.connDistKm,
+  });
+  final _NodeSnap startSnap;
+  final _NodeSnap endSnap;
+  final List<RoadEdge> edges;
+  final double totalDistKm;
+  final double graphDurMins;
+  final double connDistKm;
+}
+
+class _Entry {
+  const _Entry(this.id, this.cost);
+  final String id;
+  final double cost;
+}
+
+/// Binary min-heap for Dijkstra's priority queue.
+class _MinHeap {
+  final _data = <_Entry>[];
+
+  bool get isNotEmpty => _data.isNotEmpty;
+
+  void add(_Entry e) {
+    var i = _data.length;
+    _data.add(e);
+    while (i > 0) {
+      final p = (i - 1) ~/ 2;
+      if (_data[p].cost <= _data[i].cost) break;
+      final tmp = _data[p];
+      _data[p] = _data[i];
+      _data[i] = tmp;
+      i = p;
     }
-    return {
-      'distanceKm': double.parse((distanceKm * 1.25).toStringAsFixed(1)),
-      'durationMins': max(((distanceKm * 1.25) / 30.0 * 60.0).round(), 1),
-      'waypoints': waypoints,
-      'maneuvers': [
-        {'instruction': 'Proceed along road to destination', 'length': distanceKm}
-      ],
-    };
+  }
+
+  _Entry removeMin() {
+    final min  = _data.first;
+    final last = _data.removeLast();
+    if (_data.isEmpty) return min;
+    _data[0] = last;
+    var i = 0;
+    while (true) {
+      final l = i * 2 + 1;
+      if (l >= _data.length) break;
+      final r = l + 1;
+      var child = (r < _data.length && _data[r].cost < _data[l].cost) ? r : l;
+      if (_data[child].cost >= _data[i].cost) break;
+      final tmp = _data[child];
+      _data[child] = _data[i];
+      _data[i] = tmp;
+      i = child;
+    }
+    return min;
   }
 }

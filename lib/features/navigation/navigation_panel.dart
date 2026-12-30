@@ -6,16 +6,24 @@ class NavigationPanel extends StatelessWidget {
   final String duration;
   final VoidCallback onStopNavigation;
 
+  /// When true the route is a straight-line fallback, not a real road route.
+  final bool isStraightLine;
+
   const NavigationPanel({
     super.key,
     required this.destinationName,
     required this.distance,
     required this.duration,
     required this.onStopNavigation,
+    this.isStraightLine = false,
   });
 
   @override
   Widget build(BuildContext context) {
+    final routeLabel = isStraightLine ? 'Straight line' : 'Road route';
+    final routeIcon  = isStraightLine ? Icons.warning_amber_rounded : Icons.alt_route;
+    final routeColor = isStraightLine ? Colors.orange : Colors.green;
+
     return Card(
       elevation: 10,
       shadowColor: Colors.black38,
@@ -26,7 +34,7 @@ class NavigationPanel extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Turn instruction top banner
+            // Top banner
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
@@ -35,19 +43,27 @@ class NavigationPanel extends StatelessWidget {
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.arrow_forward, color: Colors.blue, size: 28),
+                  const Icon(Icons.navigation, color: Colors.blue, size: 28),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         const Text(
-                          'Valhalla Guidance',
-                          style: TextStyle(fontSize: 12, color: Colors.blueGrey, fontWeight: FontWeight.bold),
+                          'Navigate to',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Colors.blueGrey,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
                         Text(
-                          'Proceed to $destinationName',
-                          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.black87),
+                          destinationName,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.black87,
+                          ),
                           overflow: TextOverflow.ellipsis,
                         ),
                       ],
@@ -60,13 +76,33 @@ class NavigationPanel extends StatelessWidget {
                 ],
               ),
             ),
-            const SizedBox(height: 16),
+
+            if (isStraightLine)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Row(
+                  children: [
+                    Icon(Icons.warning_amber_rounded,
+                        size: 14, color: Colors.orange.shade700),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Road not found in offline graph — showing straight-line estimate',
+                        style: TextStyle(
+                            fontSize: 11, color: Colors.orange.shade700),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+            const SizedBox(height: 14),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
-                _buildMetricCard(context, Icons.straighten, distance, 'Distance', Colors.blue),
-                _buildMetricCard(context, Icons.timer, duration, 'Est. Time', Colors.orange),
-                _buildMetricCard(context, Icons.shield, '100%', 'Valhalla FFI', Colors.green),
+                _metric(Icons.straighten, distance, 'Distance', Colors.blue),
+                _metric(Icons.timer_outlined, duration, 'Est. Time', Colors.orange),
+                _metric(routeIcon, '100%', routeLabel, routeColor),
               ],
             ),
           ],
@@ -75,24 +111,28 @@ class NavigationPanel extends StatelessWidget {
     );
   }
 
-  Widget _buildMetricCard(BuildContext context, IconData icon, String value, String label, Color accentColor) {
+  Widget _metric(IconData icon, String value, String label, Color color) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       decoration: BoxDecoration(
-        color: accentColor.withAlpha(15),
+        color: color.withAlpha(20),
         borderRadius: BorderRadius.circular(16),
       ),
       child: Column(
         children: [
-          Icon(icon, size: 20, color: accentColor),
+          Icon(icon, size: 20, color: color),
           const SizedBox(height: 4),
           Text(
             value,
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: accentColor),
+            style: TextStyle(
+                fontWeight: FontWeight.bold, fontSize: 15, color: color),
           ),
           Text(
             label,
-            style: TextStyle(color: Colors.grey.shade600, fontSize: 11, fontWeight: FontWeight.w500),
+            style: TextStyle(
+                color: Colors.grey.shade600,
+                fontSize: 11,
+                fontWeight: FontWeight.w500),
           ),
         ],
       ),

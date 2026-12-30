@@ -1,0 +1,34 @@
+name: Publish offline region packages
+
+on:
+  push:
+    tags:
+      - 'region-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build region assets
+        run: >-
+          python map_processing/build_region_packages.py
+          --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/"
+          --output region-packages
+          --release-assets
+
+      - name: Publish release and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" region-packages/* \
+            --title "Offline regions $GITHUB_REF_NAME" \
+            --generate-notes

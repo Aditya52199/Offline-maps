@@ -1,6 +1,12 @@
 
 sources/
-assets/
+assets/*
+!assets/routing/
+assets/routing/*
+!assets/routing/README.txt
+!assets/routing/road_network.json
+!assets/routing/regions.json
+!assets/routing/valhalla_tiles.tar.placeholder
 mapprocessing/
 build/
 # Flutter/Dart build artifacts
@@ -12,3 +18,4 @@ region.osm.pbf
 region_map.mbtiles
 valhalla/
 valhalla_tiles/
+valhalla_tiles.tar
